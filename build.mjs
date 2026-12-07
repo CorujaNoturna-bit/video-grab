@@ -1,4 +1,4 @@
-﻿import { build, context } from "esbuild";
+import { build, context } from "esbuild";
 import { cpSync, mkdirSync, rmSync } from "node:fs";
 
 const watch = process.argv.includes("--watch");
@@ -19,6 +19,8 @@ const options = {
     popup: "src/popup.ts",
     download: "src/download.ts",
     options: "src/options.ts",
+    "yt-hook": "src/yt-hook.ts",
+    capture: "src/capture.ts",
   },
   outdir: "dist",
   bundle: true,

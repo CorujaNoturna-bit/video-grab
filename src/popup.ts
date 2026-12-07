@@ -1,4 +1,4 @@
-﻿import type { VideoInfo, MediaInfo, ProbeInfo } from "./types";
+import type { VideoInfo, MediaInfo, ProbeInfo } from "./types";
 import { loadDir } from "./store";
 import { getHlsInfos, pathKey, type HlsInfo } from "./hls";
 import { probeAll } from "./mp4";
@@ -7,6 +7,7 @@ const list = document.getElementById("list")!;
 const selected = new Set<string>();
 let mergeBtn: HTMLButtonElement | null = null;
 let tabTitle = "";
+let tabUrl = "";
 const TOL = 1.5; // diferença máxima de duração (s) para considerar o mesmo vídeo
 
 interface State {
@@ -16,6 +17,7 @@ interface State {
   infos: Map<string, HlsInfo>;
   probes: Map<string, ProbeInfo>;
   advanced: boolean;
+  showThumbnails: boolean;
 }
 
 type Entry =
@@ -24,11 +26,104 @@ type Entry =
 
 // ---------- utilidades ----------
 
+function clock(s: number) {
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  const sec = Math.floor(s % 60).toString().padStart(2, "0");
+  return h ? `${h}:${String(m).padStart(2, "0")}:${sec}` : `${m}:${sec}`;
+}
+
 function fmtTime(s: number) {
   if (!s || isNaN(s)) return "?";
-  const m = Math.floor(s / 60);
-  const sec = Math.floor(s % 60).toString().padStart(2, "0");
-  return `${m}:${sec}`;
+  return clock(s);
+}
+
+// "83", "1:23", "1:02:03", "1:23.5" -> segundos; "" -> null; inválido -> NaN
+function parseTime(text: string): number | null {
+  const t = text.trim().replace(",", ".");
+  if (!t) return null;
+  if (!/^\d+(:\d{1,2}){0,2}(\.\d+)?$/.test(t)) return NaN;
+  return t.split(":").reduce((acc, p) => acc * 60 + Number(p), 0);
+}
+
+// tempo atual do vídeo que está tocando na aba (respondido pelo content script)
+async function currentVideoTime(): Promise<number | null> {
+  try {
+    const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+    if (tab?.id == null) return null;
+    const r = await chrome.tabs.sendMessage(tab.id, { type: "currentTime" });
+    return typeof r?.time === "number" ? r.time : null;
+  } catch {
+    return null;
+  }
+}
+
+// Painel "De / Até" para baixar só um trecho. onGo recebe {start, end?} em segundos.
+function trimPanel(duration: number, onGo: (q: Record<string, string>) => void) {
+  const panel = document.createElement("div");
+  panel.className = "trim-panel";
+  panel.hidden = true;
+
+  const err = document.createElement("div");
+  err.className = "trim-error";
+
+  const row = (label: string, value: string, placeholder: string) => {
+    const r = document.createElement("div");
+    r.className = "trim-row";
+    const l = document.createElement("label");
+    l.textContent = label;
+    const input = document.createElement("input");
+    input.value = value;
+    input.placeholder = placeholder;
+    const now = btn("Agora", async () => {
+      const t = await currentVideoTime();
+      if (t == null) err.textContent = "Não achei um vídeo tocando na página.";
+      else {
+        input.value = clock(t);
+        err.textContent = "";
+      }
+    });
+    now.title = "Usar o tempo atual do vídeo na página";
+    r.append(l, input, now);
+    panel.append(r);
+    return input;
+  };
+
+  const from = row("De", "0:00", "0:00");
+  const to = row("Até", duration ? clock(duration) : "", duration ? clock(duration) : "fim");
+
+  const hint = document.createElement("div");
+  hint.className = "trim-hint";
+  hint.textContent = "Formato m:ss ou h:mm:ss. O corte começa no quadro-chave mais próximo (pode variar 1-2 s).";
+
+  const go = btn("Baixar trecho", () => {
+    const s = parseTime(from.value) ?? 0;
+    const e = parseTime(to.value);
+    if (Number.isNaN(s) || Number.isNaN(e as number)) {
+      err.textContent = "Tempo inválido. Use m:ss ou h:mm:ss.";
+      return;
+    }
+    if (e !== null && e <= s) {
+      err.textContent = "O fim precisa ser depois do início.";
+      return;
+    }
+    if (duration && s >= duration) {
+      err.textContent = `O vídeo tem só ${clock(duration)}.`;
+      return;
+    }
+    err.textContent = "";
+    const q: Record<string, string> = {};
+    if (s > 0) q.start = String(s);
+    if (e !== null && !(duration && e >= duration - 0.5)) q.end = String(e);
+    onGo(q);
+  }, true);
+
+  panel.append(hint, go, err);
+  const toggle = btn("✂ Trecho", () => {
+    panel.hidden = !panel.hidden;
+  });
+  toggle.title = "Escolher de que tempo até que tempo baixar";
+  return { panel, toggle };
 }
 
 function fmtSize(n: number) {
@@ -41,9 +136,21 @@ function safeTitle() {
   return (tabTitle || "video").replace(/[\\/:*?"<>|]/g, "_").slice(0, 80);
 }
 
+function extFor(m: MediaInfo) {
+  if (m.kind !== "file") return "mp4";
+  const fromPath = new URL(m.url).pathname.match(/\.(mp4|m4a|webm|m4v|mov|mkv)$/i)?.[1];
+  if (fromPath) return fromPath.toLowerCase();
+  const sub = m.mime.split("/")[1]?.toLowerCase() ?? "";
+  if (sub === "webm") return m.mime.startsWith("audio/") ? "weba" : "webm";
+  if (m.mime.startsWith("audio/") && sub === "mp4") return "m4a";
+  if (sub === "quicktime") return "mov";
+  if (sub === "x-matroska") return "mkv";
+  return "mp4"; // octet-stream e afins (Instagram, TikTok) são MP4 na prática
+}
+
 function fileName(m: MediaInfo) {
   const cleanTitle = safeTitle();
-  const ext = m.mime.split("/")[1]?.replace(/[^a-z0-9]/gi, "") || "mp4";
+  const ext = extFor(m);
   if (cleanTitle && cleanTitle !== "video") {
     return `${cleanTitle}.${ext}`;
   }
@@ -60,31 +167,40 @@ function fileName(m: MediaInfo) {
 
 function box() {
   const el = document.createElement("div");
-  el.style.cssText = "border:1px solid #ccc;border-radius:6px;padding:8px;margin-bottom:8px;font-size:12px;word-break:break-all";
+  el.className = "media-card";
   return el;
 }
 
-function btn(label: string, onClick: () => void, disabled = false) {
+function btn(label: string, onClick: () => void, primary = false, disabled = false) {
   const b = document.createElement("button");
   b.textContent = label;
   b.disabled = disabled;
-  b.style.marginRight = "6px";
+  b.className = primary ? "btn-primary" : "btn-secondary";
   b.addEventListener("click", onClick);
   return b;
 }
 
 function heading(text: string) {
   const h = document.createElement("h4");
+  h.className = "section-title";
   h.textContent = text;
-  h.style.margin = "12px 0 6px";
   return h;
 }
 
 function note(text: string) {
   const d = document.createElement("div");
+  d.className = "note-box";
   d.textContent = text;
-  d.style.cssText = "font-size:12px;margin:8px 0";
   return d;
+}
+
+function folderBar(name: string | null) {
+  const el = document.createElement("div");
+  el.className = "folder-bar";
+  const span = document.createElement("span");
+  span.textContent = name ? `Guardar em: ${name}` : "Guardar em: Transferências";
+  el.append(span, btn("Alterar", () => chrome.runtime.openOptionsPage()));
+  return el;
 }
 
 function openDownload(q: Record<string, string>) {
@@ -92,16 +208,6 @@ function openDownload(q: Record<string, string>) {
 }
 
 // ---------- barras ----------
-
-function folderBar(name: string | null) {
-  const el = document.createElement("div");
-  el.style.cssText = "display:flex;align-items:center;gap:8px;font-size:12px;margin-bottom:8px";
-  const span = document.createElement("span");
-  span.textContent = name ? `Salvar em: ${name}` : "Salvar em: Downloads (padrão)";
-  span.style.flex = "1";
-  el.append(span, btn("Alterar", () => chrome.runtime.openOptionsPage()));
-  return el;
-}
 
 function refreshMerge() {
   if (!mergeBtn) return;
@@ -115,7 +221,7 @@ function mergeBar() {
   mergeBtn = btn("", () => {
     const [a, b] = [...selected];
     openDownload({ url: a, url2: b, kind: "merge", name: `${safeTitle()}.mp4` });
-  }, true);
+  }, false, true);
   const hint = document.createElement("div");
   hint.style.cssText = "color:#555;margin-top:4px";
   hint.textContent = "Marque 2 itens (um de vídeo e um de áudio) para juntar.";
@@ -143,9 +249,12 @@ function renderMedia(m: MediaInfo, s: State, simple: boolean, extra?: string): H
   const info = s.infos.get(m.url);
   const probe = s.probes.get(m.url);
   const el = box();
-  const title = document.createElement("b");
+  const content = document.createElement("div");
+  content.className = "card-content";
 
-  // Fallback de duração: se o probe falhar (ex: CORS/403), usa a duração do <video> ativo na página
+  const title = document.createElement("b");
+  title.className = "card-title";
+
   const fallbackDuration = referenceDurations(s.videos)[0] || 0;
   const durationSec = probe?.duration || fallbackDuration;
   const durText = durationSec ? ` • ${fmtTime(durationSec)}` : "";
@@ -161,36 +270,35 @@ function renderMedia(m: MediaInfo, s: State, simple: boolean, extra?: string): H
     const role = m.kind === "hls" && roleLabel(info) ? ` • ${roleLabel(info)}` : "";
     title.textContent = `${kindLabel} • ${m.mime || "?"} • ${fmtSize(m.size)}${role}${m.kind === "file" ? (probe ? probeLabel(probe) : durText) : ""}`;
   }
-  el.append(title);
+  content.append(title);
 
   if (extra) {
     const n = document.createElement("div");
     n.style.cssText = "color:#555;margin-top:4px";
     n.textContent = extra;
-    el.append(n);
+    content.append(n);
   }
 
   if (!simple) {
     const url = document.createElement("div");
-    url.style.cssText = "color:#555;margin-top:4px";
+    url.className = "card-url";
     url.textContent = m.url.slice(0, 120);
-    el.append(url);
+    content.append(url);
   }
 
   const status = document.createElement("span");
-  status.style.color = "#555";
+  status.className = "status-msg";
 
   const actions = document.createElement("div");
-  actions.style.marginTop = "6px";
+  actions.className = "card-actions";
 
+  let trim: ReturnType<typeof trimPanel> | null = null;
   if (m.kind === "dash") {
-    actions.append(btn("Baixar (em breve)", () => {}, true));
+    actions.append(btn("Baixar (em breve)", () => {}, false, true));
   } else {
-    actions.append(
-      btn("Baixar", () => {
-        openDownload({ url: m.url, kind: m.kind, name: fileName(m) });
-      })
-    );
+    const go = (q: Record<string, string> = {}) => openDownload({ url: m.url, kind: m.kind, name: fileName(m), ...q });
+    trim = trimPanel(durationSec, go);
+    actions.append(btn("Baixar", () => go(), true), trim.toggle);
   }
 
   if (!simple) {
@@ -202,7 +310,8 @@ function renderMedia(m: MediaInfo, s: State, simple: boolean, extra?: string): H
     );
   }
   actions.append(status);
-  el.append(actions);
+  content.append(actions);
+  if (trim) content.append(trim.panel);
 
   if (!simple && m.kind === "file") {
     const cb = document.createElement("input");
@@ -214,35 +323,53 @@ function renderMedia(m: MediaInfo, s: State, simple: boolean, extra?: string): H
       refreshMerge();
     });
     const lab = document.createElement("label");
-    lab.style.cssText = "display:block;margin-top:6px";
+    lab.style.cssText = "display:block;margin-top:6px;font-size:11px";
     lab.append(cb, " selecionar para juntar");
-    el.append(lab);
+    content.append(lab);
   }
 
+  // Miniatura: busca se algum elemento <video> detectado possui thumbnail registrada
+  const matchedVideo = s.videos.find((v) => (v as any).thumb);
+  if (s.showThumbnails && (matchedVideo as any)?.thumb) {
+    const thumb = document.createElement("img");
+    thumb.src = (matchedVideo as any).thumb;
+    thumb.className = "card-thumb";
+    el.append(thumb);
+  }
+
+  el.append(content);
   return el;
 }
 
-function renderPair(e: Extract<Entry, { t: "pair" }>): HTMLElement {
+function renderPair(e: Extract<Entry, { t: "pair" }>, s: State): HTMLElement {
   const el = box();
+  const content = document.createElement("div");
+  content.className = "card-content";
+
   const title = document.createElement("b");
+  title.className = "card-title";
   const res = e.pv.width && e.pv.height ? `${e.pv.width}x${e.pv.height} • ` : "";
   const shortTitle = tabTitle ? `${tabTitle.slice(0, 45)} • ` : "Vídeo + áudio • ";
   title.textContent = `${shortTitle}${res}${fmtTime(e.pv.duration)}`;
 
   const actions = document.createElement("div");
-  actions.style.marginTop = "6px";
-  actions.append(
-    btn("Baixar", () => {
-      openDownload({
-        url: e.v.url,
-        url2: e.a.url,
-        kind: "merge",
-        name: `${safeTitle()}.mp4`,
-      });
-    })
-  );
+  actions.className = "card-actions";
+  const go = (q: Record<string, string> = {}) =>
+    openDownload({ url: e.v.url, url2: e.a.url, kind: "merge", name: `${safeTitle()}.mp4`, ...q });
+  const trim = trimPanel(e.pv.duration, go);
+  actions.append(btn("Baixar", () => go(), true), trim.toggle);
 
-  el.append(title, actions);
+  content.append(title, actions, trim.panel);
+
+  const matchedVideo = s.videos.find((v) => (v as any).thumb);
+  if (s.showThumbnails && (matchedVideo as any)?.thumb) {
+    const thumb = document.createElement("img");
+    thumb.src = (matchedVideo as any).thumb;
+    thumb.className = "card-thumb";
+    el.append(thumb);
+  }
+
+  el.append(content);
   return el;
 }
 
@@ -250,9 +377,10 @@ function renderVideo(v: VideoInfo): HTMLElement {
   const el = box();
   const label = v.kind === "blob" ? "blob (use a lista de rede)" : v.kind === "direct" ? "arquivo direto" : "sem src ainda";
   const title = document.createElement("b");
+  title.className = "card-title";
   title.textContent = `${v.width}x${v.height} • ${fmtTime(v.duration)} • ${label}${v.playing ? " • tocando" : ""}${v.inView ? " • na tela" : ""}`;
   const url = document.createElement("div");
-  url.style.cssText = "color:#555;margin-top:4px";
+  url.className = "card-url";
   url.textContent = v.src ? v.src.slice(0, 120) : "(vazio)";
   el.append(title, url);
   return el;
@@ -321,6 +449,68 @@ function buildEntries(s: State): { entries: Entry[]; hidden: number } {
   return { entries, hidden };
 }
 
+// ---------- YouTube (captura do player) ----------
+
+function renderYouTube(s: State): HTMLElement[] {
+  if (!/youtube\.com\/(watch|shorts\/|live\/)/.test(tabUrl)) {
+    return [note("Abra um vídeo do YouTube para baixar.")];
+  }
+  const dur = referenceDurations(s.videos)[0] || 0;
+  const title = tabTitle.replace(/ - YouTube$/, "") || "video";
+  const name = `${title.replace(/[\\/:*?"<>|]/g, "_").slice(0, 80)}.mp4`;
+
+  const el = box();
+  const content = document.createElement("div");
+  content.className = "card-content";
+  const t = document.createElement("b");
+  t.className = "card-title";
+  t.textContent = `${title.slice(0, 60)}${title.length > 60 ? "..." : ""}${dur ? ` • ${fmtTime(dur)}` : ""}`;
+
+  const qRow = document.createElement("label");
+  qRow.style.cssText = "display:flex;align-items:center;gap:6px;font-size:12px";
+  const sel = document.createElement("select");
+  for (const [v, l] of [["hd1080", "até 1080p"], ["hd720", "até 720p"], ["large", "até 480p"], ["max", "máxima (até 4K, mais lento)"]]) {
+    const o = document.createElement("option");
+    o.value = v;
+    o.textContent = l;
+    sel.append(o);
+  }
+  qRow.append("Qualidade:", sel);
+
+  const status = document.createElement("span");
+  status.className = "status-msg";
+
+  const go = async (q: Record<string, string> = {}) => {
+    const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+    try {
+      await chrome.tabs.sendMessage(
+        tab.id!,
+        { type: "yt-capture", start: Number(q.start ?? 0), end: q.end == null ? null : Number(q.end), quality: sel.value, name },
+        { frameId: 0 }
+      );
+      window.close();
+    } catch {
+      status.textContent = "Recarregue a página do YouTube (F5) e tente de novo.";
+    }
+  };
+
+  const actions = document.createElement("div");
+  actions.className = "card-actions";
+  const trim = trimPanel(dur, go);
+  actions.append(btn("Baixar", () => go(), true), trim.toggle, status);
+
+  const hint = document.createElement("div");
+  hint.className = "trim-hint";
+  hint.style.cssText = "font-size:11px;color:var(--text-muted)";
+  hint.textContent =
+    "O vídeo vai recarregar e tocar acelerado (8x, sem som) enquanto áudio e vídeo são capturados. " +
+    "Deixe a aba aberta; no fim, uma nova aba junta tudo e salva o arquivo.";
+
+  content.append(t, qRow, actions, trim.panel, hint);
+  el.append(content);
+  return [el];
+}
+
 // ---------- tela ----------
 
 function render(s: State) {
@@ -331,10 +521,12 @@ function render(s: State) {
     if (s.media.length) nodes.push(heading(`Mídia detectada na rede (${s.media.length})`), ...s.media.map((m) => renderMedia(m, s, false)));
     if (s.videos.length) nodes.push(heading(`Elementos <video> (${s.videos.length})`), ...s.videos.map(renderVideo));
     if (!s.media.length && !s.videos.length) nodes.push(note("Nada encontrado. Dê play no vídeo e reabra o popup."));
+  } else if (/^https:\/\/(www\.|m\.)?youtube\.com\//.test(tabUrl)) {
+    nodes.push(...renderYouTube(s));
   } else {
     const { entries, hidden } = buildEntries(s);
     if (entries.length) {
-      nodes.push(...entries.map((e) => (e.t === "pair" ? renderPair(e) : renderMedia(e.m, s, true, e.note))));
+      nodes.push(...entries.map((e) => (e.t === "pair" ? renderPair(e, s) : renderMedia(e.m, s, true, e.note))));
       if (hidden) nodes.push(note(`${hidden} arquivo(s) de outros vídeos ou qualidades ocultos. Veja tudo no modo avançado.`));
     } else if (s.media.length || s.videos.length) {
       nodes.push(note("Nada pronto para baixar ainda. Dê play no vídeo e reabra o popup, ou veja tudo no modo avançado."));
@@ -343,11 +535,12 @@ function render(s: State) {
     }
   }
 
-  const toggle = btn(s.advanced ? "Voltar ao modo simples" : "Ver tudo (avançado)", async () => {
+  const toggle = btn(s.advanced ? "Modo simples" : "Ver tudo (avançado)", async () => {
     s.advanced = !s.advanced;
     await chrome.storage.local.set({ advanced: s.advanced });
     render(s);
   });
+  toggle.className = "btn-toggle";
   nodes.push(toggle);
 
   list.replaceChildren(...nodes);
@@ -360,12 +553,13 @@ async function main() {
     return;
   }
   tabTitle = tab.title ?? "";
+  tabUrl = tab.url ?? "";
 
   const vk = `videos:${tab.id}`;
   const mk = `media:${tab.id}`;
   const [stored, prefs, dir] = await Promise.all([
     chrome.storage.session.get([vk, mk]),
-    chrome.storage.local.get("advanced"),
+    chrome.storage.local.get({ advanced: false, showThumbnails: true }),
     loadDir().catch(() => null),
   ]);
 
@@ -378,7 +572,15 @@ async function main() {
     probeAll(media.filter((m) => m.kind === "file").map((m) => m.url)),
   ]);
 
-  render({ dir, videos, media, infos, probes, advanced: !!prefs.advanced });
+  render({
+    dir,
+    videos,
+    media,
+    infos,
+    probes,
+    advanced: !!prefs.advanced,
+    showThumbnails: !!prefs.showThumbnails,
+  });
 }
 
 main();

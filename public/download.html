@@ -3,20 +3,53 @@
   <head>
     <meta charset="utf-8" />
     <title>Video Grabber - Download</title>
+    <link rel="stylesheet" href="style.css" />
     <style>
-      body { font-family: system-ui, sans-serif; max-width: 640px; margin: 40px auto; padding: 0 16px; }
-      progress { width: 100%; height: 20px; }
-      #status { margin: 12px 0; word-break: break-all; }
-      #actions button { padding: 8px 14px; margin: 8px 0; }
-      #error { color: #b00020; }
+      body {
+        max-width: 580px;
+        margin: 40px auto;
+        padding: 0 16px;
+      }
+      .download-panel {
+        background-color: var(--card-bg);
+        border: 1px solid var(--border-color);
+        border-radius: var(--radius);
+        padding: 20px;
+        display: flex;
+        flex-direction: column;
+        gap: 14px;
+      }
+      progress {
+        width: 100%;
+        height: 12px;
+        border-radius: 6px;
+        overflow: hidden;
+      }
+      progress::-webkit-progress-bar {
+        background-color: var(--border-color);
+      }
+      progress::-webkit-progress-value {
+        background-color: var(--primary);
+      }
+      #status {
+        font-size: 13px;
+        font-weight: 500;
+        word-break: break-all;
+      }
+      #error {
+        color: var(--danger);
+        font-size: 13px;
+      }
     </style>
   </head>
   <body>
-    <h2>Video Grabber</h2>
-    <div id="status">Iniciando...</div>
-    <div id="actions"></div>
-    <progress id="bar" value="0" max="1"></progress>
-    <div id="error"></div>
+    <div class="download-panel">
+      <h2 style="font-size: 18px;">Video Grabber</h2>
+      <div id="status">A iniciar...</div>
+      <div id="actions"></div>
+      <progress id="bar" value="0" max="1"></progress>
+      <div id="error"></div>
+    </div>
     <script src="download.js"></script>
   </body>
 </html>

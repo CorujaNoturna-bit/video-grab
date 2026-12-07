@@ -1,5 +1,8 @@
-﻿import { FFmpeg } from "@ffmpeg/ffmpeg";
+import { FFmpeg } from "@ffmpeg/ffmpeg";
 import { loadDir } from "./store";
+import { assemble, trackBytes } from "./ytmux";
+import { loadChunks, deleteCapture } from "./capdb";
+import { abs, parseMedia, pickSegments, isFmp4, ffmpegArgs, inputName, type Part, type Range } from "./trim";
 
 const statusEl = document.getElementById("status")!;
 const barEl = document.getElementById("bar") as HTMLProgressElement;
@@ -23,13 +26,22 @@ interface Sink {
   abort(): Promise<void>;
 }
 
-interface Part {
-  blob: Blob;
-  fmp4: boolean;
+function rangeTag(r: Range) {
+  const f = (s: number) => {
+    const h = Math.floor(s / 3600);
+    const m = Math.floor((s % 3600) / 60);
+    const sec = Math.floor(s % 60);
+    return (h ? `${h}h` : "") + `${m}m${String(sec).padStart(2, "0")}s`;
+  };
+  return ` [${f(r.start)}-${r.end == null ? "fim" : f(r.end)}]`;
+}
+
+function withExt(name: string, ext: string, r: Range | null = null) {
+  const stem = name.replace(/\.[a-z0-9]{2,5}$/i, "") || "video";
+  return `${stem}${r ? rangeTag(r) : ""}.${ext}`;
 }
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
-const abs = (u: string, base: string) => new URL(u, base).toString();
 
 // ---------- pasta de destino ----------
 
@@ -68,15 +80,57 @@ async function uniqueName(dir: FileSystemDirectoryHandle, name: string) {
   }
 }
 
-function saveBlob(blob: Blob, name: string) {
-  const a = document.createElement("a");
-  a.href = URL.createObjectURL(blob);
-  a.download = name;
-  document.body.append(a);
-  a.click();
-  a.remove();
-  setTimeout(() => URL.revokeObjectURL(a.href), 60_000);
+class CanceledError extends Error {
+  constructor() {
+    super("Salvamento cancelado: você fechou a janela de escolha do local.");
+    this.name = "CanceledError";
+  }
 }
+
+// Nomes aceitos pelo chrome.downloads (Windows recusa \ / : * ? " < > | e nomes terminados em ponto/espaço)
+function safeName(name: string) {
+  const n = name.replace(/[\\/:*?"<>|\u0000-\u001f]+/g, "_").replace(/[. ]+$/, "").trim();
+  return (n || "video").slice(0, 180);
+}
+
+// Salva via chrome.downloads; com saveAs=true o Chrome abre a janela "Salvar como" do sistema.
+// Resolve com o caminho final escolhido; rejeita se o usuário cancelar.
+async function saveBlob(blob: Blob, name: string, saveAs: boolean): Promise<string> {
+  const href = URL.createObjectURL(blob);
+  try {
+    if (saveAs) statusEl.textContent = "Escolha onde salvar o arquivo na janela que abriu...";
+    const id = await chrome.downloads.download({ url: href, filename: safeName(name), saveAs, conflictAction: "uniquify" });
+    return await new Promise<string>((resolve, reject) => {
+      const check = async () => {
+        const [item] = await chrome.downloads.search({ id });
+        if (!item) return;
+        if (item.state === "complete") finishWith(() => resolve(item.filename || name));
+        else if (item.state === "interrupted")
+          finishWith(() =>
+            reject(item.error === "USER_CANCELED" ? new CanceledError() : new Error(`Download interrompido (${item.error}).`))
+          );
+      };
+      const onChanged = (d: chrome.downloads.DownloadDelta) => {
+        if (d.id === id && (d.state || d.error)) check();
+      };
+      const finishWith = (fn: () => void) => {
+        chrome.downloads.onChanged.removeListener(onChanged);
+        fn();
+      };
+      chrome.downloads.onChanged.addListener(onChanged);
+      check();
+    });
+  } finally {
+    setTimeout(() => URL.revokeObjectURL(href), 60_000);
+  }
+}
+
+async function askWhere(): Promise<boolean> {
+  const { askWhere } = await chrome.storage.local.get<{ askWhere?: boolean }>({ askWhere: true });
+  return askWhere !== false;
+}
+
+let ASK = true;
 
 async function openSink(dir: PermDir | null, name: string, mime: string): Promise<Sink> {
   let bytes = 0;
@@ -100,20 +154,24 @@ async function openSink(dir: PermDir | null, name: string, mime: string): Promis
     };
   }
 
-  // sem pasta escolhida: junta na memória e salva em Downloads
+  // sem pasta escolhida (ou "perguntar onde salvar"): junta na memória e salva via chrome.downloads
   const chunks: BlobPart[] = [];
-  return {
+  const sink: Sink = {
     label: `Downloads\\${name}`,
     size: () => bytes,
     write: async (d) => {
       chunks.push(d as BlobPart);
       bytes += d.byteLength;
     },
-    close: async () => saveBlob(new Blob(chunks, { type: mime }), name),
+    close: async () => {
+      sink.label = await saveBlob(new Blob(chunks, { type: mime }), name, ASK);
+      chunks.length = 0;
+    },
     abort: async () => {
       chunks.length = 0;
     },
   };
+  return sink;
 }
 
 async function saveRaw(dir: PermDir | null, name: string, blob: Blob, mime: string) {
@@ -176,31 +234,6 @@ function parseMaster(text: string, base: string): Master {
   return { video: best.url, audio: best.group ? audioGroups.get(best.group) ?? null : null };
 }
 
-function parseMedia(text: string, base: string) {
-  const lines = text.split(/\r?\n/).map((l) => l.trim());
-  let init: string | null = null;
-  const segments: string[] = [];
-
-  for (const line of lines) {
-    if (line.startsWith("#EXT-X-KEY:") && !/METHOD=NONE/.test(line)) {
-      throw new Error("Stream criptografado (EXT-X-KEY). Ainda não suportado.");
-    }
-    if (line.startsWith("#EXT-X-MAP:")) {
-      const m = line.match(/URI="([^"]+)"/);
-      if (m) init = abs(m[1], base);
-    }
-    if (line && !line.startsWith("#")) segments.push(abs(line, base));
-  }
-
-  if (!text.includes("#EXT-X-ENDLIST")) {
-    throw new Error("Stream ao vivo (sem EXT-X-ENDLIST). Ainda não suportado.");
-  }
-  if (!segments.length) throw new Error("Nenhum segmento encontrado.");
-  return { init, segments };
-}
-
-const isFmp4 = (init: string | null, segments: string[]) => !!init || /\.(m4s|mp4|m4a)(\?|$)/i.test(segments[0]);
-
 async function pump(urls: string[], sink: Sink, label = "segmentos") {
   const buf = new Map<number, ArrayBuffer>();
   let next = 0;
@@ -252,10 +285,11 @@ async function pump(urls: string[], sink: Sink, label = "segmentos") {
   await chain;
 }
 
-async function collect(playlistUrl: string, label: string): Promise<Part> {
+async function collect(playlistUrl: string, label: string, range: Range | null): Promise<Part> {
   const text = (await fetchRetry(playlistUrl, "text")) as string;
   const { init, segments } = parseMedia(text, playlistUrl);
-  const urls = init ? [init, ...segments] : segments;
+  const { kept, offset } = pickSegments(segments, range);
+  const urls = init ? [init, ...kept.map((s) => s.url)] : kept.map((s) => s.url);
 
   const chunks: BlobPart[] = [];
   let bytes = 0;
@@ -272,71 +306,95 @@ async function collect(playlistUrl: string, label: string): Promise<Part> {
     },
   };
   await pump(urls, sink, label);
-  return { blob: new Blob(chunks), fmp4: isFmp4(init, segments) };
+  return { blob: new Blob(chunks), fmp4: isFmp4(init, segments), offset };
 }
 
-function baseName(url: string) {
-  try {
-    const last = new URL(url).pathname.split("/").pop() || "video";
-    return decodeURIComponent(last).replace(/\.[a-z0-9]+$/i, "").replace(/[\\/:*?"<>|]/g, "_") || "video";
-  } catch {
-    return "video";
-  }
-}
+// ---------- ffmpeg.wasm: juntar e/ou recortar ----------
 
-// ---------- mux (ffmpeg.wasm) ----------
-
-async function muxWithFfmpeg(v: Part, a: Part): Promise<ArrayBuffer> {
+// Junta as partes (vídeo e áudio) num MP4 e, se houver trecho, corta.
+// Usa cópia de stream (sem reencodar): rápido, mas o corte começa no quadro-chave mais próximo.
+async function runFfmpeg(parts: Part[], range: Range | null, outExt = "mp4"): Promise<ArrayBuffer> {
   const ff = new FFmpeg();
   ff.on("log", ({ message }) => console.log("[ffmpeg]", message));
 
+  statusEl.textContent = "Carregando ffmpeg...";
+  barEl.removeAttribute("value");
   await ff.load({
     classWorkerURL: chrome.runtime.getURL("ffmpeg/worker.js"),
     coreURL: chrome.runtime.getURL("ffmpeg/ffmpeg-core.js"),
     wasmURL: chrome.runtime.getURL("ffmpeg/ffmpeg-core.wasm"),
   });
 
-  const vn = v.fmp4 ? "v.mp4" : "v.ts";
-  const an = a.fmp4 ? "a.mp4" : "a.ts";
-  await ff.writeFile(vn, new Uint8Array(await v.blob.arrayBuffer()));
-  await ff.writeFile(an, new Uint8Array(await a.blob.arrayBuffer()));
-
-  statusEl.textContent = "Juntando áudio e vídeo...";
-  const code = await ff.exec(["-i", vn, "-i", an, "-map", "0", "-map", "1", "-c", "copy", "-movflags", "+faststart", "out.mp4"]);
-  if (code !== 0) throw new Error(`ffmpeg terminou com código ${code}`);
-
-  const out = await ff.readFile("out.mp4");
-  ff.terminate();
-  if (typeof out === "string") throw new Error("Saída inesperada do ffmpeg.");
-  return out.buffer.slice(out.byteOffset, out.byteOffset + out.byteLength) as ArrayBuffer;
-}
-
-async function downloadMuxed(videoUrl: string, audioUrl: string, name: string, dir: PermDir | null) {
-  const v = await collect(videoUrl, "vídeo");
-  const a = await collect(audioUrl, "áudio");
-
-  barEl.removeAttribute("value");
-  statusEl.textContent = "Carregando ffmpeg...";
-
   try {
-    const out = await muxWithFfmpeg(v, a);
-    const label = await saveRaw(dir, name, new Blob([out]), "video/mp4");
-    barEl.max = 1;
-    barEl.value = 1;
-    statusEl.textContent = `Pronto! Salvo em ${label} (${(out.byteLength / 1048576).toFixed(1)} MB). Pode fechar esta aba.`;
-  } catch (e) {
-    console.error("[VideoGrabber] mux falhou", e);
-    errorEl.textContent = "Não consegui juntar áudio e vídeo: " + (e as Error).message;
-    const base = name.replace(/\.mp4$/i, "");
-    const l1 = await saveRaw(dir, `${base}.video.${v.fmp4 ? "mp4" : "ts"}`, v.blob, "video/mp4");
-    const l2 = await saveRaw(dir, `${base}.audio.${a.fmp4 ? "m4a" : "ts"}`, a.blob, "audio/mp4");
-    barEl.max = 1;
-    barEl.value = 1;
-    statusEl.textContent = `Salvei separados: ${l1} e ${l2}.`;
+    for (let i = 0; i < parts.length; i++) {
+      await ff.writeFile(inputName(i, parts[i]), new Uint8Array(await parts[i].blob.arrayBuffer()));
+    }
+    const outName = `out.${outExt}`;
+    const args = ffmpegArgs(parts, range, outName);
+
+    statusEl.textContent = range
+      ? parts.length > 1 ? "Juntando áudio e vídeo e recortando o trecho..." : "Recortando o trecho..."
+      : "Juntando áudio e vídeo...";
+    const code = await ff.exec(args);
+    if (code !== 0) throw new Error(`ffmpeg terminou com código ${code}`);
+
+    const out = await ff.readFile(outName);
+    if (typeof out === "string") throw new Error("Saída inesperada do ffmpeg.");
+    if (!out.byteLength) throw new Error("O ffmpeg gerou um arquivo vazio (trecho fora do vídeo?).");
+    return out.buffer.slice(out.byteOffset, out.byteOffset + out.byteLength) as ArrayBuffer;
+  } finally {
+    ff.terminate();
   }
 }
 
-async function downloadHls(url: string, dir: PermDir | null) {
+function done(label: string, bytes: number, extra = "") {
+  barEl.max = 1;
+  barEl.value = 1;
+  statusEl.textContent = `Pronto! Salvo em ${label} (${(bytes / 1048576).toFixed(1)} MB).${extra} Pode fechar esta aba.`;
+}
+
+// Processa com ffmpeg; se falhar, salva o que foi baixado sem processar.
+// outExts: contêineres de saída tentados em ordem (ex.: mp4 e, se o codec não couber, mkv)
+async function finish(parts: Part[], name: string, range: Range | null, dir: PermDir | null, outExts = ["mp4"]) {
+  try {
+    let lastErr: unknown;
+    for (const ext of outExts) {
+      try {
+        const out = await runFfmpeg(parts, range, ext);
+        const mime = ext === "mp4" ? "video/mp4" : ext === "webm" ? "video/webm" : "video/x-matroska";
+        done(await saveRaw(dir, withExt(name, ext, range), new Blob([out]), mime), out.byteLength);
+        return;
+      } catch (e) {
+        if (e instanceof CanceledError) throw e;
+        console.warn(`[VideoGrabber] saída .${ext} falhou`, e);
+        lastErr = e;
+      }
+    }
+    throw lastErr;
+  } catch (e) {
+    if (e instanceof CanceledError) throw e;
+    console.error("[VideoGrabber] ffmpeg falhou", e);
+    errorEl.textContent =
+      (range ? "Não consegui recortar" : "Não consegui juntar áudio e vídeo") + ": " + (e as Error).message;
+    const labels: string[] = [];
+    const names = parts.length > 1 ? ["video", "audio"] : [""];
+    for (let i = 0; i < parts.length; i++) {
+      const p = parts[i];
+      const suffix = names[i] ? `.${names[i]}` : "";
+      const ext = p.ext === "webm" ? "webm" : p.fmp4 ? (names[i] === "audio" ? "m4a" : "mp4") : "ts";
+      labels.push(await saveRaw(dir, withExt(name, ext, range).replace(/(\.[a-z0-9]+)$/i, `${suffix}$1`), p.blob, "video/mp4"));
+    }
+    barEl.max = 1;
+    barEl.value = 1;
+    statusEl.textContent = range
+      ? `Salvei sem o corte exato (${parts.length > 1 ? "separados" : "segmentos do trecho"}): ${labels.join(" e ")}.`
+      : `Salvei separados: ${labels.join(" e ")}.`;
+  }
+}
+
+// ---------- HLS ----------
+
+async function downloadHls(url: string, name: string, dir: PermDir | null, range: Range | null) {
   statusEl.textContent = "Lendo playlist...";
   let playlistUrl = url;
   let audioUrl: string | null = null;
@@ -353,17 +411,24 @@ async function downloadHls(url: string, dir: PermDir | null) {
   }
 
   if (audioUrl) {
-    await downloadMuxed(playlistUrl, audioUrl, `${baseName(url)}.mp4`, dir);
+    const v = await collect(playlistUrl, "vídeo", range);
+    const a = await collect(audioUrl, "áudio", range);
+    await finish([v, a], name, range, dir);
     return;
   }
 
+  if (range) {
+    const p = await collect(playlistUrl, "trecho", range);
+    await finish([p], name, range, dir);
+    return;
+  }
+
+  // vídeo inteiro numa faixa só: grava direto no disco, sem ffmpeg
   const { init, segments } = parseMedia(text, playlistUrl);
-  const urls = init ? [init, ...segments] : segments;
-
+  const urls = init ? [init, ...segments.map((s) => s.url)] : segments.map((s) => s.url);
   const fmp4 = isFmp4(init, segments);
-  const name = `${baseName(url)}.${fmp4 ? "mp4" : "ts"}`;
 
-  const sink = await openSink(dir, name, fmp4 ? "video/mp4" : "video/mp2t");
+  const sink = await openSink(dir, withExt(name, fmp4 ? "mp4" : "ts"), fmp4 ? "video/mp4" : "video/mp2t");
   try {
     await pump(urls, sink);
     await sink.close();
@@ -371,8 +436,7 @@ async function downloadHls(url: string, dir: PermDir | null) {
     await sink.abort();
     throw e;
   }
-  barEl.value = barEl.max;
-  statusEl.textContent = `Pronto! Salvo em ${sink.label} (${(sink.size() / 1048576).toFixed(1)} MB). Pode fechar esta aba.`;
+  done(sink.label, sink.size());
 }
 
 // ---------- arquivo direto ----------
@@ -400,12 +464,10 @@ async function downloadFile(url: string, name: string, dir: PermDir | null) {
     await sink.abort();
     throw e;
   }
-  statusEl.textContent = `Pronto! Salvo em ${sink.label} (${(sink.size() / 1048576).toFixed(1)} MB). Pode fechar esta aba.`;
+  done(sink.label, sink.size());
 }
 
-// ---------- juntar dois arquivos diretos (ex.: Facebook) ----------
-
-async function fetchWhole(url: string, label: string): Promise<Part> {
+async function fetchWhole(url: string, label: string, offset: number): Promise<Part> {
   const r = await fetch(url, { credentials: "include" });
   if (!r.ok || !r.body) throw new Error(`HTTP ${r.status}`);
   const total = Number(r.headers.get("content-length")) || 0;
@@ -421,48 +483,64 @@ async function fetchWhole(url: string, label: string): Promise<Part> {
     chunks.push(value as BlobPart);
     got += value.byteLength;
     if (total) barEl.value = got;
-    statusEl.textContent = `Baixando ${label}: ${(got / 1048576).toFixed(1)} MB`;
+    statusEl.textContent = `Baixando ${label}: ${(got / 1048576).toFixed(1)} MB${total ? ` de ${(total / 1048576).toFixed(1)} MB` : ""}`;
   }
-  return { blob: new Blob(chunks), fmp4: true };
+  return { blob: new Blob(chunks), fmp4: true, offset };
 }
 
-async function downloadMerge(url1: string, url2: string, name: string, dir: PermDir | null) {
-  const p1 = await fetchWhole(url1, "arquivo 1");
-  const p2 = await fetchWhole(url2, "arquivo 2");
+// ---------- YouTube (captura do MediaSource) ----------
 
-  barEl.removeAttribute("value");
-  statusEl.textContent = "Carregando ffmpeg...";
+async function downloadYt(cap: string, name: string, dir: PermDir | null, range: Range | null) {
+  statusEl.textContent = "Lendo a captura...";
+  const chunks = await loadChunks(cap);
+  if (!chunks.length) throw new Error("A captura está vazia (foi cancelada ou já processada?).");
+  const { video, audio } = assemble(chunks);
+  if (!video && !audio) throw new Error("Não consegui reconhecer o vídeo capturado.");
 
-  try {
-    const out = await muxWithFfmpeg(p1, p2);
-    const label = await saveRaw(dir, name, new Blob([out]), "video/mp4");
-    barEl.max = 1;
-    barEl.value = 1;
-    statusEl.textContent = `Pronto! Salvo em ${label} (${(out.byteLength / 1048576).toFixed(1)} MB). Pode fechar esta aba.`;
-  } catch (e) {
-    console.error("[VideoGrabber] mux falhou", e);
-    errorEl.textContent = "Não consegui juntar: " + (e as Error).message;
-    const base = name.replace(/\.mp4$/i, "");
-    const l1 = await saveRaw(dir, `${base}.parte1.mp4`, p1.blob, "video/mp4");
-    const l2 = await saveRaw(dir, `${base}.parte2.mp4`, p2.blob, "video/mp4");
-    barEl.max = 1;
-    barEl.value = 1;
-    statusEl.textContent = `Salvei separados: ${l1} e ${l2}.`;
+  const parts: Part[] = [];
+  for (const t of [video, audio]) {
+    if (!t) continue;
+    const first = t.units[0].ts;
+    parts.push({
+      blob: new Blob(trackBytes(t) as BlobPart[]),
+      fmp4: t.container === "mp4",
+      ext: t.container,
+      offset: range ? Math.max(0, range.start - first) : 0,
+    });
   }
+  if (!video) errorEl.textContent = "Aviso: só o áudio foi capturado.";
+  else if (!audio) errorEl.textContent = "Aviso: só o vídeo foi capturado (sem áudio).";
+
+  await finish(parts, name, range, dir, ["mp4", "mkv"]);
+  await deleteCapture(cap).catch(() => {});
 }
 
 // ---------- main ----------
+
+function readRange(params: URLSearchParams): Range | null {
+  const start = Number(params.get("start") ?? 0);
+  const endRaw = params.get("end");
+  const end = endRaw == null || endRaw === "" ? null : Number(endRaw);
+  if (!Number.isFinite(start) || start < 0 || (end != null && (!Number.isFinite(end) || end <= start))) {
+    throw new Error("Trecho inválido.");
+  }
+  return start > 0 || end != null ? { start, end } : null;
+}
 
 async function main() {
   const params = new URLSearchParams(location.search);
   const url = params.get("url");
   const kind = params.get("kind") ?? "hls";
   const name = params.get("name") || "video.mp4";
-  if (!url) throw new Error("URL não informada.");
+  const cap = params.get("cap");
+  if (!url && !(kind === "yt" && cap)) throw new Error("URL não informada.");
+  const range = readRange(params);
 
+  ASK = await askWhere();
   let dir: PermDir | null = null;
   try {
-    dir = await getDir();
+    // "perguntar onde salvar" tem prioridade sobre a pasta fixa
+    dir = ASK ? null : await getDir();
   } catch (e) {
     console.warn("[VideoGrabber] pasta indisponível, usando Downloads", e);
     statusEl.textContent = "Não foi possível acessar a pasta salva. Usando Downloads.";
@@ -470,12 +548,34 @@ async function main() {
   }
 
   const url2 = params.get("url2");
-  if (kind === "merge" && url2) await downloadMerge(url, url2, name, dir);
-  else if (kind === "file") await downloadFile(url, name, dir);
-  else await downloadHls(url, dir);
+  if (kind === "yt" && cap) {
+    await downloadYt(cap, name, dir, range);
+  } else if (!url) {
+    throw new Error("URL não informada.");
+  } else if (kind === "merge" && url2) {
+    const off = range?.start ?? 0;
+    const p1 = await fetchWhole(url, "vídeo", off);
+    const p2 = await fetchWhole(url2, "áudio", off);
+    await finish([p1, p2], name, range, dir);
+  } else if (kind === "file") {
+    if (range) {
+      // MP4 direto: precisa do arquivo inteiro para cortar (o índice fica no arquivo todo)
+      const p = await fetchWhole(url, "vídeo inteiro (para recortar)", range.start);
+      await finish([p], name, range, dir);
+    } else {
+      await downloadFile(url, name, dir);
+    }
+  } else {
+    await downloadHls(url, name, dir, range);
+  }
 }
 
 main().catch((e) => {
+  if (e instanceof CanceledError) {
+    errorEl.textContent = e.message;
+    statusEl.textContent = "Cancelado.";
+    return;
+  }
   errorEl.textContent = "Erro: " + (e as Error).message;
   statusEl.textContent = "Falhou.";
 });
