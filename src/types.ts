@@ -8,6 +8,7 @@
   frameUrl: string;
   playing: boolean;
   inView: boolean;
+  thumb?: string
 }
 
 export type MediaKind = "file" | "hls" | "dash";
